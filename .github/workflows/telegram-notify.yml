@@ -1,0 +1,73 @@
+name: Telegram CI Notify
+
+# Lives in a PUBLIC repo on purpose. This started out in ajmarkow/utilities,
+# which is private -- and GitHub resolves a reusable workflow using the
+# CALLER's token, so a public caller cannot read it. nix-components is public
+# (it is consumed as a flake input via github:ajmarkow/nix-components), so
+# calling the private copy failed at parse time with:
+#
+#   failed to parse workflow: error parsing called workflow
+#   "ajmarkow/utilities/.github/workflows/telegram-notify.yml@main"
+#   : workflow was not found
+#
+# Nothing in here is sensitive -- cbrgm/telegram-github-action is a public
+# marketplace action and the GIFs are public S3 objects. The only secrets are
+# passed in by the caller. So a public home keeps ONE definition that both
+# public and private callers can use, instead of a copy per repo.
+
+on:
+  workflow_call:
+    inputs:
+      status:
+        required: true
+        type: string # "success" or "failure"
+    secrets:
+      TELEGRAM_TOKEN:
+        required: true
+      TELEGRAM_CHAT_ID:
+        required: true
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      # Infisical-synced secrets can carry a trailing newline, which breaks
+      # the action's URL construction (e.g. ".../bot<token>\n/sendAnimation"
+      # → "invalid control character in URL"). Trim before use.
+      - name: Trim secrets
+        id: trimmed
+        env:
+          RAW_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          RAW_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          token=$(printf '%s' "$RAW_TOKEN" | tr -d '[:space:]')
+          chat_id=$(printf '%s' "$RAW_CHAT_ID" | tr -d '[:space:]')
+          # An unset/empty secret makes both ::add-mask:: calls below emit
+          # "Can't add secret mask for empty string" and the send step then
+          # fails. That is the intended signal -- it means the caller repo is
+          # missing TELEGRAM_TOKEN/TELEGRAM_CHAT_ID -- so fail loudly here
+          # with a message that names the cause instead.
+          if [ -z "$token" ] || [ -z "$chat_id" ]; then
+            echo "::error::TELEGRAM_TOKEN and/or TELEGRAM_CHAT_ID is empty." \
+              "Check that they are set as secrets on ${{ github.repository }}."
+            exit 1
+          fi
+          # Trimmed values differ from the originally-registered secret
+          # strings, so GitHub's automatic log masking won't catch them on
+          # its own — explicitly re-register them as masked before they can
+          # appear in any subsequent step's logs.
+          echo "::add-mask::$token"
+          echo "::add-mask::$chat_id"
+          printf 'token=%s\n' "$token" >> "$GITHUB_OUTPUT"
+          printf 'chat_id=%s\n' "$chat_id" >> "$GITHUB_OUTPUT"
+
+      - name: Send Telegram notification
+        uses: cbrgm/telegram-github-action@v1
+        with:
+          token: ${{ steps.trimmed.outputs.token }}
+          to: ${{ steps.trimmed.outputs.chat_id }}
+          parse-mode: html
+          media: ${{ inputs.status == 'success' && 'https://ajm-public-bucket.s3.us-east-1.amazonaws.com/GIFS/success.gif' || 'https://ajm-public-bucket.s3.us-east-1.amazonaws.com/GIFS/failure-v2.gif' }}
+          media-type: animation
+          message: |
+            ${{ inputs.status == 'success' && 'CI succeeded' || 'CI failed' }} on <a href="https://github.com/${{ github.repository }}">${{ github.repository }}</a>, see run link for more info, <a href="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}">here</a>.

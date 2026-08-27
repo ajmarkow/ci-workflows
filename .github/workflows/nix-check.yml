@@ -152,8 +152,12 @@ jobs:
       # silently pushes nothing -- a green build with a cold cache. `secrets` is
       # not available in a step-level `if:`, so the emptiness check has to
       # happen in a run step.
+      # A fork PR gets no secrets by design (GitHub withholds them so a
+      # stranger's PR can't exfiltrate them), so an empty token there means
+      # "fork", not "misconfigured" -- skip rather than fail, so the flake
+      # check still runs and reports honestly.
       - name: Require cachix token
-        if: inputs.cachix-cache != ''
+        if: inputs.cachix-cache != '' && github.event.pull_request.head.repo.fork != true
         env:
           CACHIX_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
         run: |
@@ -163,8 +167,11 @@ jobs:
             exit 1
           fi
 
+      # Same fork exemption as "Require cachix token" above: an empty token
+      # here would just make this action's own push silently no-op, but
+      # skipping keeps the step list honest about what actually ran.
       - uses: cachix/cachix-action@v17
-        if: inputs.cachix-cache != ''
+        if: inputs.cachix-cache != '' && github.event.pull_request.head.repo.fork != true
         with:
           name: ${{ inputs.cachix-cache }}
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
@@ -214,7 +221,10 @@ jobs:
     # !cancelled() rather than always(): always() is also true on cancellation,
     # and telegram-notify.yml renders any non-'success' status as "CI failed" --
     # so always() sends a false failure alert every time a run is cancelled.
-    if: ${{ !cancelled() && inputs.notify }}
+    # A fork PR gets no secrets by design, so notify would just exit 1 on an
+    # empty token -- skip it there rather than turning a green flake check
+    # into a red run over a notification that could never have worked.
+    if: ${{ !cancelled() && inputs.notify && github.event.pull_request.head.repo.fork != true }}
     # Absolute form, never ./ -- GitHub does not document how a relative nested
     # reference resolves when the containing workflow was itself called from
     # another repository, and implementations have disagreed (nektos/act#5888).

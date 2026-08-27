@@ -119,6 +119,10 @@ The caller **must** keep its own workflow named `Check` (the top-level
 `workflow_run: workflows: ["Check"]`, which matches the *caller's* workflow
 name — rename it and deploys stop firing, silently.
 
+On a pull request from a fork, the cachix push and the Telegram notification
+are both skipped, because fork PRs receive no secrets. `nix flake check` and
+the builds still run.
+
 ### Callers
 
 - `nix-components` — `.github/workflows/check.yml`

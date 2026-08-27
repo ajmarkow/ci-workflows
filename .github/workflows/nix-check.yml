@@ -1,0 +1,226 @@
+name: Nix Check
+
+# Shared `nix flake check` + build for the four Nix flake repos
+# (nix-components, nix-mac, nix-pixelbook, nix-server). Each of those keeps a
+# thin .github/workflows/check.yml that supplies only what genuinely differs;
+# everything else lives here so it stops drifting four ways.
+#
+# Callers MUST keep their workflow-level `name: Check`. nix-server's deploy.yml
+# triggers on `workflow_run: workflows: ["Check"]`, which matches the CALLER's
+# workflow name -- rename it and deploys stop firing, silently and forever.
+
+on:
+  workflow_call:
+    inputs:
+      systems:
+        description: >-
+          JSON array of {"system","runner"} objects, consumed as the job matrix.
+          Both keys are REQUIRED on every entry: a missing "runner" leaves
+          runs-on empty and the job dies at dispatch, and a missing "system"
+          silently produces `.#packages..<name>`. Must be non-empty -- an empty
+          array is a hard matrix error, not a skipped job. The JSON is not
+          validated, so a typo here is a runtime failure rather than a parse
+          error.
+        required: true
+        type: string
+      check-flags:
+        description: 'Appended to `nix flake check`. In use: "", "--impure", "--no-build".'
+        required: false
+        type: string
+        default: ''
+      build-attrs:
+        description: >-
+          Newline-separated flake attributes to build. Each entry is everything
+          AFTER the `.#`, so `nixosConfigurations.foo.config.system.build.toplevel`,
+          not `.#nixosConfigurations...`.
+        required: false
+        type: string
+        default: ''
+      build-flags:
+        description: 'Appended to every `nix build`. In use: "--dry-run", "--dry-run --impure", "--no-link --print-out-paths".'
+        required: false
+        type: string
+        default: ''
+      build-all-packages:
+        description: >-
+          Enumerate `.#packages.<system>` and build every attribute. `nix flake
+          check` builds `checks` but only EVALUATES `packages`, so without this
+          a package that evaluates cleanly and fails to compile would pass.
+          Enumerated dynamically because a hardcoded list silently stops
+          covering newly added packages.
+        required: false
+        type: boolean
+        default: false
+      accept-flake-config:
+        description: >-
+          Honour the flake's own nixConfig. Needed when a flake declares
+          extra-substituters, which Nix otherwise refuses with "ignoring
+          untrusted flake configuration setting".
+        required: false
+        type: boolean
+        default: false
+      nix-path:
+        description: install-nix-action's nix_path. Empty is equivalent to omitting it.
+        required: false
+        type: string
+        default: ''
+      cachix-cache:
+        description: Cachix cache name to push to. Empty disables the cachix step entirely.
+        required: false
+        type: string
+        default: ''
+      extra-env:
+        description: >-
+          KEY=VALUE lines appended to $GITHUB_ENV. Single-line values only --
+          $GITHUB_ENV needs heredoc syntax for multi-line and rejects a bare
+          embedded newline. For configs whose evaluation reads builtins.getEnv.
+        required: false
+        type: string
+        default: ''
+      notify:
+        description: >-
+          Send a Telegram notification. Defaults to FALSE deliberately, and
+          opting in is the caller's job. telegram-notify.yml exits 1 on an empty
+          token or chat id; `secrets` is not available in a job-level `if:`; and
+          `continue-on-error` is not a supported key on a reusable-workflow call
+          job. So there is no way for this workflow to soft-skip notify when a
+          caller has not wired the secrets -- a default of true would let one
+          forgotten secret turn a green flake into a red build.
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      CACHIX_AUTH_TOKEN:
+        required: false
+      TELEGRAM_TOKEN:
+        required: false
+      TELEGRAM_CHAT_ID:
+        required: false
+
+# A ceiling request, not a grant: a called workflow's permissions can only be
+# downgraded from the caller's, never elevated. A caller with
+# `permissions: {}` still breaks actions/checkout here.
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # The reported check name is `<caller job id> / <this name>`, e.g.
+    # `check / nix flake check (x86_64-linux)`. That differs from the
+    # pre-consolidation names in all four repos. Verified safe: none of them has
+    # enforced required status checks (nix-components is unprotected with its
+    # only ruleset disabled; the three private repos cannot use the feature on
+    # the free plan). Re-check before enabling branch protection anywhere.
+    name: nix flake check (${{ matrix.system }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      # Report every system on a failure rather than cancelling the siblings --
+      # whether a break is one-arch or all is the first useful signal.
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.systems) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          # '' is exactly equivalent to omitting this: install-nix.sh guards
+          # with `if [[ -n "${INPUT_NIX_PATH:-}" ]]`.
+          nix_path: ${{ inputs.nix-path }}
+          # Load-bearing. The action writes the `access-tokens = github.com=...`
+          # line itself; without it, unauthenticated github: flake-input tarball
+          # fetches hit HTTP 429 on busy runners. secrets.GITHUB_TOKEN is
+          # available inside a called workflow without being declared.
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            ${{ inputs.accept-flake-config && 'accept-flake-config = true' || '' }}
+
+      # After install-nix-action on purpose: that action also writes to
+      # $GITHUB_ENV (NIX_PATH, TMPDIR, NIX_SSL_CERT_FILE...) and would win on
+      # any key collision. Value goes through an intermediate env var so a
+      # caller's string cannot inject shell.
+      - name: Export extra env
+        if: inputs.extra-env != ''
+        env:
+          EXTRA_ENV: ${{ inputs.extra-env }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$EXTRA_ENV" >> "$GITHUB_ENV"
+
+      # cachix-action with a name but an empty authToken runs read-only and
+      # silently pushes nothing -- a green build with a cold cache. `secrets` is
+      # not available in a step-level `if:`, so the emptiness check has to
+      # happen in a run step.
+      - name: Require cachix token
+        if: inputs.cachix-cache != ''
+        env:
+          CACHIX_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CACHIX_TOKEN" ]; then
+            echo "::error::cachix-cache is set but CACHIX_AUTH_TOKEN is empty; the push would be silently skipped."
+            exit 1
+          fi
+
+      - uses: cachix/cachix-action@v17
+        if: inputs.cachix-cache != ''
+        with:
+          name: ${{ inputs.cachix-cache }}
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Check flake
+        run: nix flake check ${{ inputs.check-flags }}
+
+      - name: Build attrs
+        if: inputs.build-attrs != ''
+        env:
+          ATTRS: ${{ inputs.build-attrs }}
+          BUILD_FLAGS: ${{ inputs.build-flags }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$ATTRS" | while read -r attr; do
+            [ -n "$attr" ] || continue
+            echo "::group::$attr"
+            # shellcheck disable=SC2086
+            nix build ".#$attr" $BUILD_FLAGS
+            echo "::endgroup::"
+          done
+
+      # Deliberately jq-free: nix's own --raw + concatStringsSep avoids
+      # depending on jq being present on every runner image.
+      - name: Build all packages
+        if: inputs.build-all-packages
+        env:
+          SYSTEM: ${{ matrix.system }}
+          BUILD_FLAGS: ${{ inputs.build-flags }}
+        run: |
+          set -euo pipefail
+          pkgs=$(nix eval --raw ".#packages.$SYSTEM" \
+            --apply 'ps: builtins.concatStringsSep " " (builtins.attrNames ps)')
+          echo "Building: $pkgs"
+          for p in $pkgs; do
+            echo "::group::$p"
+            # shellcheck disable=SC2086
+            nix build ".#packages.$SYSTEM.$p" $BUILD_FLAGS
+            echo "::endgroup::"
+          done
+
+  notify:
+    needs: check
+    # MUST be wrapped in ${{ }}: a bare leading `!` is a YAML tag indicator and
+    # `if: !cancelled() && ...` is a parse error.
+    #
+    # !cancelled() rather than always(): always() is also true on cancellation,
+    # and telegram-notify.yml renders any non-'success' status as "CI failed" --
+    # so always() sends a false failure alert every time a run is cancelled.
+    if: ${{ !cancelled() && inputs.notify }}
+    # Absolute form, never ./ -- GitHub does not document how a relative nested
+    # reference resolves when the containing workflow was itself called from
+    # another repository, and implementations have disagreed (nektos/act#5888).
+    uses: ajmarkow/ci-workflows/.github/workflows/telegram-notify.yml@v1
+    with:
+      status: ${{ needs.check.result }}
+    secrets:
+      TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

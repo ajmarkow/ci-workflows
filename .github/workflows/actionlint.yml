@@ -1,0 +1,24 @@
+name: actionlint
+
+# This repo has no other CI. A YAML or expression error in a reusable workflow
+# here is otherwise only discoverable when a downstream caller (nix-components,
+# nix-mac, nix-pixelbook, nix-server) next runs it -- which is how the bug that
+# started this consolidation was found in the first place.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: reviewdog/action-actionlint@v1
+        with:
+          fail_level: error

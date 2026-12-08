@@ -27,7 +27,7 @@ on:
         description: 'Appended to `nix flake check`. In use: "", "--impure", "--no-build".'
         required: false
         type: string
-        default: ''
+        default: ""
       build-attrs:
         description: >-
           Newline-separated flake attributes to build. Each entry is everything
@@ -35,12 +35,12 @@ on:
           not `.#nixosConfigurations...`.
         required: false
         type: string
-        default: ''
+        default: ""
       build-flags:
         description: 'Appended to every `nix build`. In use: "--dry-run", "--dry-run --impure", "--no-link --print-out-paths".'
         required: false
         type: string
-        default: ''
+        default: ""
       build-all-packages:
         description: >-
           Enumerate `.#packages.<system>` and build every attribute. `nix flake
@@ -63,12 +63,12 @@ on:
         description: install-nix-action's nix_path. Empty is equivalent to omitting it.
         required: false
         type: string
-        default: ''
+        default: ""
       cachix-cache:
         description: Cachix cache name to push to. Empty disables the cachix step entirely.
         required: false
         type: string
-        default: ''
+        default: ""
       extra-env:
         description: >-
           KEY=VALUE lines appended to $GITHUB_ENV. Single-line values only --
@@ -76,7 +76,7 @@ on:
           embedded newline. For configs whose evaluation reads builtins.getEnv.
         required: false
         type: string
-        default: ''
+        default: ""
       notify:
         description: >-
           Send a Telegram notification. Defaults to FALSE deliberately, and
@@ -212,6 +212,17 @@ jobs:
             nix build ".#packages.$SYSTEM.$p" $BUILD_FLAGS
             echo "::endgroup::"
           done
+
+      # Last, and on failure too: a full disk is a common reason a build fails.
+      # Gated on the secrets being passed, not on `notify` -- disk-check skips
+      # Telegram on empty credentials instead of failing, so the reason
+      # `notify` defaults to false does not apply here. Same fork exemption as
+      # the cachix steps above.
+      - uses: ajmarkow/ci-workflows/disk-check@v1
+        if: ${{ !cancelled() && github.event.pull_request.head.repo.fork != true }}
+        with:
+          telegram-token: ${{ secrets.TELEGRAM_TOKEN }}
+          telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
 
   notify:
     needs: check

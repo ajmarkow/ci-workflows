@@ -1,0 +1,97 @@
+name: Runner disk check
+description: >-
+  Warn when a runner filesystem is at or above a usage threshold, and send a
+  Telegram alert if credentials are given. Never fails the job: a full disk
+  is a signal to act on, not a reason to turn a green build red.
+
+# Composite action, not a reusable workflow: a reusable workflow runs as its
+# own job on a fresh runner, so it would measure the wrong disk. This must run
+# as a step inside the job whose runner it is checking.
+#
+# Usage, as the LAST step of a job:
+#   - uses: ajmarkow/ci-workflows/disk-check@v1
+#     if: ${{ !cancelled() }}
+#     with:
+#       telegram-token: ${{ secrets.TELEGRAM_TOKEN }}
+#       telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+inputs:
+  threshold:
+    description: Usage percent at or above which to alert.
+    required: false
+    default: "75"
+  paths:
+    description: >-
+      Space-separated paths whose filesystems to check. Paths that do not
+      exist are skipped; paths on the same filesystem are reported once.
+      /nix is the Nix store, which is what fills up on these runners.
+    required: false
+    default: "/nix ."
+  telegram-token:
+    description: Bot token. Empty skips the Telegram alert (annotation only).
+    required: false
+    default: ""
+  telegram-chat-id:
+    description: Chat id. Empty skips the Telegram alert (annotation only).
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Check runner disk usage
+      shell: bash
+      env:
+        THRESHOLD: ${{ inputs.threshold }}
+        CHECK_PATHS: ${{ inputs.paths }}
+        RAW_TOKEN: ${{ inputs.telegram-token }}
+        RAW_CHAT_ID: ${{ inputs.telegram-chat-id }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        REPO: ${{ github.repository }}
+        JOB: ${{ github.job }}
+        RUNNER: ${{ runner.name }} (${{ runner.os }})
+      run: |
+        set -uo pipefail
+
+        seen=" "
+        report=""
+        for p in $CHECK_PATHS; do
+          [ -e "$p" ] || continue
+          # -P: POSIX output, one line per filesystem, same columns on Linux
+          # and macOS. -k: 1K blocks on both.
+          out=$(df -Pk "$p" | awk 'NR==2 {print $1, $2, $3, $5, $6}')
+          [ -n "$out" ] || continue
+          read -r fs total used pct mount <<<"$out"
+          case "$seen" in *" $fs "*) continue ;; esac
+          seen="$seen$fs "
+          pct=${pct%\%}
+          line="$mount: ${pct}% used ($((used / 1048576))G of $((total / 1048576))G)"
+          echo "$line"
+          if [ "$pct" -ge "$THRESHOLD" ]; then
+            echo "::warning title=Runner disk at ${pct}%::$line (threshold ${THRESHOLD}%)"
+            report="$report"$'\n'"$line"
+          fi
+        done
+
+        [ -n "$report" ] || exit 0
+
+        # Infisical-synced secrets can carry a trailing newline; see
+        # telegram-notify.yml.
+        token=$(printf '%s' "$RAW_TOKEN" | tr -d '[:space:]')
+        chat_id=$(printf '%s' "$RAW_CHAT_ID" | tr -d '[:space:]')
+        if [ -z "$token" ] || [ -z "$chat_id" ]; then
+          echo "No Telegram credentials given; annotation only."
+          exit 0
+        fi
+        echo "::add-mask::$token"
+        echo "::add-mask::$chat_id"
+
+        text="⚠️ Runner disk at or above ${THRESHOLD}% on ${REPO} (job ${JOB}, ${RUNNER}):${report}"$'\n'"${RUN_URL}"
+        if ! curl -fsS -o /dev/null \
+            "https://api.telegram.org/bot${token}/sendMessage" \
+            --data-urlencode "chat_id=${chat_id}" \
+            --data-urlencode "text=${text}" \
+            --data-urlencode "disable_web_page_preview=true"; then
+          echo "::warning::Telegram disk alert failed to send."
+        fi
+        exit 0
